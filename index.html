@@ -1,0 +1,1117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Station 22 - Process HMI</title>
+<!--
+================================================================================
+ STATION 22 - DIHYDROGEN MONOXIDE TANK - digital twin of the hands-on OT training kit.
+ Self-contained (inline CSS + SVG + JS). Dark SOC style. No dependencies.
+
+ Scripted, dependency-free: no continuous physics loop. The tank level animates
+ (animateLevel) only during an attack/recovery; all other values are set per state.
+
+ LIVE API (window.Station22)
+   Station22.applyState({ level, flow, tempC, setpoint, pump })   push live values (any subset)
+   Station22.setPump(true|false)
+   Station22.setSetpoint(0-100)
+   Station22.scenario('normal'|'overfill')
+   Station22.setSim()                            no-op (kept for API compatibility)
+
+ STABLE IDS: #liq (tank fill), #gauge, #needle, #flow-val, #knob-ptr,
+   #lamp-run, #lamp-alarm, #status-text, readout values r-level /
+   r-temp / r-flow / r-p105 / r-p106 / r-sp.
+================================================================================
+-->
+<style>
+  :root{
+    --bg:#05080d; --panel:#0e1c2e; --panel-2:#0a1522; --panel-3:#0b1626;
+    --ink:#e9eff7; --muted:#9aa8b8; --dim:#5f6e80;
+    --ok:#1fd187; --ok-fill:rgba(31,209,135,.10); --ok-line:rgba(31,209,135,.5);
+    --amber:#ffb43a; --amber-hot:#ffe2a8; --amber-fill:rgba(255,180,58,.09);
+    --crit:#f6494f; --crit-soft:#ff8e92; --crit-fill:rgba(246,73,79,.14);
+    --info:#3b9bf0; --edge:rgba(59,155,240,.22);
+    --fluid-1:#39c0ee; --fluid-2:#1573a8; --fluid-deep:#0c3f63;
+    --steel:#7f93a8; --steel-dim:#45566b;
+    --font-ui:"Segoe UI Variable Display","Segoe UI",system-ui,-apple-system,"Helvetica Neue",sans-serif;
+    --font-mono:ui-monospace,"Cascadia Mono","SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  }
+  html,body{margin:0;height:100%;background:var(--bg)}
+  body{box-sizing:border-box;padding:14px;color:var(--ink);font-family:var(--font-ui);overflow:hidden}
+  .wrap{max-width:2100px;height:100%;margin:0 auto;display:flex;flex-direction:column;gap:12px}
+  .frame{border-radius:18px;overflow:hidden;background:
+      radial-gradient(1200px 700px at 78% -10%, #10263c 0%, transparent 60%),
+      radial-gradient(900px 600px at -6% 110%, #0c1b30 0%, transparent 55%),
+      var(--bg);
+    border:1px solid var(--edge);box-shadow:0 30px 80px rgba(0,0,0,.55);
+    min-height:0;min-width:0;flex:0 1 auto;display:flex;align-items:center;justify-content:center}
+  svg{display:block;height:100%;width:auto;max-width:100%;max-height:100%}
+  text{font-family:var(--font-ui);fill:var(--ink)}
+  .mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+  .mid{text-anchor:middle}.end{text-anchor:end}
+
+  /* grid + frame */
+  .g-minor{fill:none;stroke:rgba(59,155,240,.045);stroke-width:1}
+  .g-major{fill:none;stroke:rgba(59,155,240,.09);stroke-width:1}
+
+  /* header */
+  .h-title{font-size:30px;font-weight:800;letter-spacing:.12em}
+  .h-sub{font-size:15px;letter-spacing:.2em;fill:var(--muted)}
+  .h-ip{font-size:14px;letter-spacing:.14em;fill:var(--info)}
+  .chip-bg{fill:var(--ok-fill);stroke:var(--ok-line);stroke-width:1.5;transition:fill .3s,stroke .3s}
+  .chip-dot{fill:var(--ok)}
+  .chip-t{font-size:15px;font-weight:800;letter-spacing:.16em;fill:var(--ok)}
+  .alarm .chip-bg{fill:var(--crit-fill);stroke:var(--crit)}
+  .alarm .chip-dot{fill:var(--crit);animation:blink 1s steps(2) infinite}
+  .alarm .chip-t{fill:var(--crit-soft)}
+  @keyframes blink{50%{opacity:.15}}
+
+  /* panels / section titles */
+  .card{fill:var(--panel-2);fill-opacity:.55;stroke:var(--edge);stroke-width:1}
+  .sect{font-size:13px;font-weight:700;letter-spacing:.22em;fill:var(--muted)}
+
+  /* pipes (static process lines - no ambient animation) */
+  .pipe{fill:none;stroke:var(--steel);stroke-width:6;stroke-linecap:round;stroke-linejoin:round}
+  .arrow{fill:var(--steel)}
+
+  /* tank */
+  .tank-shell{fill:url(#s-tankgrad);stroke:var(--steel);stroke-width:3}
+  .tank-rim{fill:none;stroke:rgba(255,255,255,.16);stroke-width:1.5}
+  .liq{fill:url(#s-fluidgrad)}
+  .liq-surface{stroke:var(--fluid-1);stroke-width:2.5;opacity:.9}
+  .tank-name{font-size:19px;font-weight:700;letter-spacing:.04em;fill:#dfe9f3}
+  .tank-sub{font-size:12px;letter-spacing:.22em;fill:var(--muted)}
+
+  /* instrument bubbles (ISA) */
+  .inst{fill:var(--panel-3);stroke:var(--info);stroke-width:2;filter:url(#s-glow-sm)}
+  .inst-sq{fill:var(--panel-3);stroke:var(--info);stroke-width:2;filter:url(#s-glow-sm)}
+  .inst-div{stroke:var(--edge);stroke-width:1}
+  .inst-fn{font-size:16px;font-weight:800;letter-spacing:.06em;fill:var(--info)}
+  .inst-no{font-size:14px;font-weight:600;fill:var(--muted)}
+  .sig{fill:none;stroke:var(--info);stroke-width:1.6;stroke-dasharray:2 5;opacity:.65}
+
+  /* valves */
+  .valve{stroke:var(--steel);stroke-width:2;transition:fill .3s,stroke .3s}
+  .valve.open{fill:var(--ok-fill);stroke:var(--ok)}
+  .valve.idle{fill:#12202f;stroke:var(--steel)}
+  .valve.forced{fill:var(--crit-fill);stroke:var(--crit)}
+  .act{fill:none;stroke:var(--steel);stroke-width:2}
+  .act-top{fill:var(--panel-3);stroke:var(--steel);stroke-width:2}
+  .act-dome{fill:var(--panel-3);stroke:var(--steel);stroke-width:2}   /* diaphragm actuator on control valves */
+  .thandle{fill:none;stroke:var(--steel);stroke-width:2;stroke-linecap:round}  /* manual valve handle */
+  .orifice{fill:none;stroke:var(--steel);stroke-width:2}             /* orifice plate */
+  .vlabel{font-size:12px;font-weight:700;letter-spacing:.1em;fill:var(--muted)}
+  /* plain-language captions (what each graphic is) - dark halo keeps them legible over pipes */
+  .glab{font-size:11px;font-weight:600;letter-spacing:.02em;fill:#b8c4d2;stroke:var(--bg);stroke-width:2.5;paint-order:stroke;stroke-linejoin:round;pointer-events:none}
+
+  /* pump + heat exchanger (static) */
+  #pump{transition:opacity .3s}
+  #pump.off{opacity:.4}                              /* stopped pump is clearly dimmed */
+  .pump-body{fill:url(#s-metgrad);stroke:var(--steel);stroke-width:2.5;transition:stroke .3s,filter .3s}
+  .pump-imp{stroke:var(--amber-hot);stroke-width:3;fill:none;stroke-linecap:round;transition:stroke .3s}
+  .pump-body.run{stroke:var(--ok);filter:url(#s-glow-sm)}
+  #pump.off .pump-imp{stroke:var(--steel-dim)}
+  .hx-body{fill:url(#s-metgrad);stroke:var(--steel);stroke-width:2.5}
+  .hx-zig{fill:none;stroke:var(--amber-hot);stroke-width:2.5;stroke-linejoin:round}
+  .cool{fill:none;stroke:var(--info);stroke-width:3.5;stroke-linecap:round;opacity:.85}
+
+  /* gauge */
+  .gz-track{stroke:#16293d;stroke-width:14;fill:none;stroke-linecap:round}
+  .gz-fill{fill:none;stroke-width:14;stroke-linecap:round;transition:stroke .3s ease}
+  .gz-fill.green{stroke:#1fd187}
+  .gz-fill.amber{stroke:#ffb43a}
+  .gz-fill.red{stroke:#f6494f}
+  .gz-tick{stroke:var(--dim);stroke-width:2}
+  .gz-tick.maj{stroke:var(--muted);stroke-width:2.5}
+  .gz-tl{font-size:13px;fill:var(--muted)}
+  .gz-cap{font-size:15px;font-weight:700;letter-spacing:.22em;fill:var(--muted)}
+  .gz-val{font-size:48px;font-weight:800;fill:var(--ink)}
+  .gz-unit{font-size:18px;font-weight:600;fill:var(--muted)}
+  .needle{stroke:var(--amber);stroke-width:3;stroke-linecap:round;
+    transition:transform .25s cubic-bezier(.22,1,.36,1)}
+  .needle-hub{fill:#0a1119;stroke:var(--amber);stroke-width:3}
+  .needle-bearing{fill:var(--amber)}
+  .bell{fill:none;stroke:var(--dim);stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;transition:stroke .3s}
+  .alarm .bell{stroke:var(--crit);animation:ring 1.1s ease-in-out infinite}
+  @keyframes ring{0%,100%{transform:rotate(0)}25%{transform:rotate(9deg)}75%{transform:rotate(-9deg)}}
+
+  /* readout tiles */
+  .tile{fill:var(--panel-2);fill-opacity:.7;stroke:var(--edge);stroke-width:1}
+  .tile-cap{font-size:12px;font-weight:700;letter-spacing:.14em;fill:var(--muted)}
+  .tile-val{font-size:30px;font-weight:800;fill:var(--info)}
+  .tile-unit{font-size:14px;font-weight:600;fill:var(--muted)}
+  .tile.hot .tile-val{fill:var(--crit)}
+
+  /* knob */
+  .knob-face{fill:url(#s-metgrad);stroke:var(--steel-dim);stroke-width:3}
+  .knob-bezel{fill:none;stroke:#0a1119;stroke-width:2;opacity:.6}
+  .knob-track{fill:none;stroke:#16293d;stroke-width:6;stroke-linecap:round}
+  .knob-fill{fill:none;stroke:var(--amber);stroke-width:6;stroke-linecap:round}
+  .knob-ptr{stroke:var(--amber);stroke-width:5;stroke-linecap:round}
+  .knob-hub{fill:#0a1119;stroke:var(--amber);stroke-width:2.5}
+  .knob-val{font-size:21px;font-weight:800;fill:var(--ink)}
+  .knob-tick{stroke:var(--dim);stroke-width:2}
+  .knob-cap{font-size:13px;font-weight:700;letter-spacing:.16em;fill:var(--muted)}
+  .knob-hit{fill:transparent;cursor:grab}
+  .knob-hit:active{cursor:grabbing}
+
+  /* lamps */
+  .lamp-ring{fill:#0a1119;stroke:var(--steel-dim);stroke-width:3}
+  .lamp-run{fill:#123; transition:fill .3s}
+  .lamp-run.on{fill:var(--ok);filter:url(#s-glow)}
+  .lamp-alarm{fill:#311; transition:fill .3s}
+  .lamp-alarm.on{fill:var(--crit);filter:url(#s-glow)}
+  .lamp-alarm.on{animation:lampblink 1s steps(2) infinite}
+  @keyframes lampblink{50%{opacity:.45}}
+  .lamp-cap{font-size:13px;font-weight:700;letter-spacing:.14em;fill:var(--muted)}
+
+  /* buttons */
+  .btn{cursor:pointer}
+  .btn-bg{fill:var(--panel-3);stroke:var(--edge);stroke-width:1.5;transition:fill .2s,stroke .2s}
+  .btn:hover .btn-bg{stroke:var(--info)}
+  .btn.active .btn-bg{fill:rgba(59,155,240,.16);stroke:var(--info)}
+  .btn.danger.active .btn-bg{fill:var(--crit-fill);stroke:var(--crit)}
+  .btn-t{font-size:15px;font-weight:700;letter-spacing:.1em;fill:var(--ink);pointer-events:none}
+
+  /* ===================== SOC NARRATIVE LAYER ===================== */
+  .topbar{display:flex;align-items:center;gap:20px;padding:10px 20px;margin:0;flex:0 0 auto;
+    background:linear-gradient(180deg,#122339,#0c1726);border:1px solid var(--edge);border-radius:14px}
+  .tb-brand{font-weight:800;letter-spacing:.12em;font-size:16px;line-height:1.2;white-space:nowrap}
+  .tb-brand small{display:block;font-weight:600;letter-spacing:.2em;font-size:10px;color:var(--muted);margin-top:3px}
+  .pipeline{display:flex;gap:6px;list-style:none;margin:0;padding:0;flex:1;justify-content:center;flex-wrap:wrap}
+  .pipeline li{display:flex;align-items:center;gap:8px;padding:7px 15px;border-radius:999px;border:1px solid var(--edge);
+    background:var(--panel-3);color:var(--dim);font-size:11px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase;
+    transition:color .4s,border-color .4s,background .4s,box-shadow .4s}
+  .pipeline .n{width:21px;height:21px;border-radius:50%;display:grid;place-items:center;background:#16263a;color:var(--dim);
+    font-size:11px;font-family:var(--font-mono);transition:all .4s}
+  .pipeline li.done{color:var(--muted)} .pipeline li.done .n{background:var(--ok-fill);color:var(--ok)}
+  .pipeline li.active{color:#fff;border-color:var(--info);background:linear-gradient(180deg,#14304d,#0f2740);box-shadow:0 0 0 1px #3b9bf055,0 0 16px #3b9bf033}
+  .pipeline li.active .n{background:var(--info);color:#04121f}
+  .pipeline li.active.s-attack,.pipeline li.active.s-detect{border-color:var(--crit);box-shadow:0 0 0 1px #f6494f55,0 0 16px #f6494f33}
+  .pipeline li.active.s-attack .n,.pipeline li.active.s-detect .n{background:var(--crit);color:#120406}
+  .pipeline li.active.s-recover{border-color:var(--ok);box-shadow:0 0 0 1px #1fd18755,0 0 16px #1fd18733}
+  .pipeline li.active.s-recover .n{background:var(--ok);color:#042014}
+  .btn-reset{background:var(--panel-3);color:var(--muted);border:1px solid var(--edge);border-radius:10px;
+    font:700 13px/1 var(--font-ui);letter-spacing:.06em;padding:11px 15px;cursor:pointer;transition:all .2s;white-space:nowrap}
+  .btn-reset:hover{color:var(--ink);border-color:var(--info)}
+
+  /* single-screen stage: HMI on the left, actions + SOC panels on the right */
+  .stage{flex:1 1 auto;display:flex;gap:12px;min-height:0;min-width:0}
+  .rightcol{flex:1 1 340px;min-width:320px;max-width:820px;display:flex;flex-direction:column;gap:12px;min-height:0}
+
+  .actionbar{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0;flex:0 0 auto}
+  .act-btn{display:flex;align-items:center;gap:11px;text-align:left;padding:11px 14px;border-radius:12px;cursor:pointer;
+    background:var(--panel-2);border:1px solid var(--edge);color:var(--ink);transition:background .2s,border-color .2s;font-family:var(--font-ui)}
+  .act-btn .ico{font-size:20px;width:24px;text-align:center}
+  .act-btn b{display:block;font-size:14px}.act-btn small{display:block;color:var(--muted);font-size:11px;margin-top:2px;line-height:1.3}
+  .act-btn.ok{border-color:rgba(31,209,135,.35)} .act-btn.ok:hover{background:var(--ok-fill);border-color:var(--ok)}
+  .act-btn.bad{border-color:rgba(246,73,79,.35)} .act-btn.bad:hover{background:var(--crit-fill);border-color:var(--crit)}
+
+  .soc{flex:1 1 auto;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:12px;margin:0;min-height:0}
+  .panel{background:linear-gradient(180deg,#0f1a2b,#0b1420);border:1px solid var(--edge);border-radius:12px;display:flex;flex-direction:column;overflow:hidden;min-height:0}
+  .panel-head{display:flex;align-items:center;justify-content:space-between;padding:8px 13px;border-bottom:1px solid var(--edge);background:rgba(10,21,34,.7);flex:0 0 auto}
+  .panel-title{font-weight:700;letter-spacing:2px;font-size:12px}
+  .panel-tag{color:var(--muted);font-size:11px;font-family:var(--font-mono)}
+  .panel-body{padding:11px 13px;overflow:auto;flex:1 1 auto;min-height:0}
+  .muted-note{color:var(--dim);font-size:13px;line-height:1.5}
+
+  .alert{border:1px solid var(--edge);border-radius:9px;padding:9px 11px;margin-bottom:9px;background:var(--panel-2)}
+  .alert.crit{border-color:rgba(246,73,79,.45);background:linear-gradient(90deg,#231219,#0d1a29 55%)}
+  .alert.auth{border-color:rgba(31,209,135,.3)}
+  .alert.warn{border-color:rgba(255,180,58,.5);background:linear-gradient(90deg,#241c0f,#0d1a29 55%)}
+  .alert-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+  .alert-sig{font-size:13px;font-weight:600}
+  .pill{font-size:10px;font-weight:800;letter-spacing:.1em;padding:2px 6px;border-radius:5px;margin-right:6px}
+  .pill.c{background:var(--crit);color:#120406}.pill.a{background:var(--ok);color:#042014}.pill.w{background:var(--amber);color:#120a02}
+  .alert-time{font-size:11px;color:var(--muted);font-family:var(--font-mono);white-space:nowrap}
+  .alert-meta{font-size:11px;color:var(--muted);margin-top:4px;font-family:var(--font-mono)}
+  .ip-bad{color:var(--crit-soft)}.ip-ok{color:var(--ok)}
+
+  .triage-card{border:1px solid rgba(246,73,79,.4);border-radius:10px;overflow:hidden}
+  .tc-head{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;background:var(--crit-fill);border-bottom:1px solid rgba(246,73,79,.4)}
+  .tc-title{font-weight:800;color:var(--crit-soft);font-size:13px;letter-spacing:.03em}
+  .tc-time{font-size:11px;color:var(--muted);font-family:var(--font-mono)}
+  .tc-rows{padding:10px 12px;display:flex;flex-direction:column;gap:7px}
+  .tc-row{display:grid;grid-template-columns:62px 1fr;gap:8px;font-size:12.5px}
+  .tc-row .k{color:var(--muted);letter-spacing:.04em}
+  .tc-row .v{color:var(--ink)}.tc-row .v.bad{color:var(--crit-soft);font-family:var(--font-mono)}
+  .mitre{display:flex;flex-wrap:wrap;gap:5px;margin:1px 0 2px}
+  .mitre-chip{font-size:10.5px;background:var(--panel-3);border:1px solid var(--edge);border-radius:5px;padding:2px 6px;color:var(--muted)}
+  .mitre-chip b{color:var(--info)}
+  .tc-why{color:var(--muted);font-size:12px;line-height:1.5}
+  details.pkt{margin-top:2px;border-top:1px solid var(--edge);padding-top:8px}
+  details.pkt summary{cursor:pointer;color:var(--info);font-size:12px}
+  .pkt-raw{font-family:var(--font-mono);font-size:11.5px;color:var(--amber-hot);background:#0a1522;border-radius:6px;padding:7px;margin:7px 0;word-break:break-all}
+  .pkt-field{display:grid;grid-template-columns:66px 1fr;gap:8px;font-size:11.5px;margin:2px 0}
+  .pkt-hex{font-family:var(--font-mono);color:var(--amber)}
+  .pkt-mean{color:var(--muted)}
+  .pkt-note{font-size:11.5px;color:var(--crit-soft);margin-top:7px;line-height:1.45}
+
+  .respond-locked{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;height:100%;color:var(--dim);text-align:center;padding:14px}
+  .respond-locked .lk{font-size:28px}
+  .resp-actions{display:flex;flex-direction:column;gap:10px}
+  .r-btn{display:flex;align-items:center;gap:12px;text-align:left;padding:11px 13px;border-radius:10px;cursor:pointer;
+    background:var(--panel-2);border:1px solid var(--edge);color:var(--ink);transition:border-color .2s;font-family:var(--font-ui)}
+  .r-btn .ico{font-size:19px;width:22px;text-align:center}
+  .r-btn b{display:block;font-size:13.5px}.r-btn small{display:block;color:var(--muted);font-size:11.5px}
+  .r-btn:hover:not(:disabled){border-color:var(--info)}
+  .r-btn:disabled{opacity:.4;cursor:not-allowed}
+  .resp-note{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.5}
+
+  .tl{display:flex;gap:10px;padding:7px 0;border-bottom:1px solid rgba(59,155,240,.08)}
+  .tl-ico{font-size:15px;width:20px;text-align:center}
+  .tl-time{font-size:10.5px;color:var(--dim);font-family:var(--font-mono)}
+  .tl-text{font-size:12.5px;color:var(--ink);line-height:1.4}
+
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);opacity:0;pointer-events:none;
+    background:#0d1a29;border:1px solid var(--edge);border-radius:10px;padding:12px 18px;font-size:14px;transition:opacity .3s,transform .3s;z-index:50;max-width:80vw}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .toast.bad{border-color:var(--crit);color:var(--crit-soft)} .toast.ok{border-color:var(--ok);color:var(--ok)}
+  .toast.warn{border-color:var(--amber);color:var(--amber-hot)}
+
+  .blocked-banner{position:fixed;inset:0;display:none;align-items:center;justify-content:center;z-index:60;background:rgba(5,8,13,.6)}
+  .blocked-banner.show{display:flex}
+  .bb-card{background:#1a0d12;border:2px solid var(--crit);border-radius:16px;padding:28px 44px;text-align:center;box-shadow:0 0 60px #f6494f55}
+  .bb-ico{font-size:40px}.bb-title{font-size:26px;font-weight:800;color:var(--crit-soft);letter-spacing:.08em;margin:6px 0}
+  .bb-sub{color:var(--muted);font-size:14px}
+
+  /* ---- overfill drama + sensor-spoof reveal ---- */
+  .screen-alarm{position:fixed;inset:0;pointer-events:none;z-index:40;opacity:0;transition:opacity .35s;
+    box-shadow:inset 0 0 0 7px var(--crit), inset 0 0 220px rgba(246,73,79,.7)}
+  .screen-alarm.on{opacity:1;animation:scanalarm .95s ease-in-out infinite}
+  @keyframes scanalarm{0%,100%{opacity:.28}50%{opacity:1}}
+  /* gentle early warning flash while the tank is starting to overfill (before the full alarm) */
+  .screen-warn{position:fixed;inset:0;pointer-events:none;z-index:39;opacity:0;transition:opacity .4s;
+    box-shadow:inset 0 0 0 2px rgba(246,73,79,.45), inset 0 0 85px rgba(246,73,79,.2)}
+  .screen-warn.on{opacity:1;animation:scanwarn 1.9s ease-in-out infinite}
+  @keyframes scanwarn{0%,100%{opacity:.1}50%{opacity:.5}}
+  /* auto-play speech-bubble callouts */
+  .callout{pointer-events:none;transition:opacity .3s}
+  .co-box{fill:#0c1826;stroke:var(--edge);stroke-width:1.5}
+  .co-text{font-size:25px;font-weight:800;fill:var(--ink)}
+  .callout.bad .co-box{stroke:var(--crit);fill:#1b1016}
+  .callout.bad .co-text{fill:var(--crit-soft)}
+  .callout.ok .co-box{stroke:var(--ok);fill:#0c1a16}
+  .callout.ok .co-text{fill:#9fe8c7}
+  .liq.hot{fill:url(#s-fluidwarn)}
+  .liq-surface.hot{stroke:#ff8e92}
+  .hh-line{stroke:var(--crit);stroke-width:1.5;stroke-dasharray:6 6;opacity:.4}
+  .hh-lbl{font-size:12px;font-weight:700;fill:var(--crit-soft);letter-spacing:.06em}
+  .ovf-lbl{font-size:16px;font-weight:800;fill:var(--crit-soft);text-anchor:middle;letter-spacing:.08em}
+  #overflow{transition:opacity .3s}
+  .drip{fill:#bfe8ff}
+  .drip-a{transform-box:fill-box;animation:drip 1.1s ease-in infinite}
+  @keyframes drip{0%{transform:translateY(0);opacity:0}12%{opacity:1}100%{transform:translateY(46px);opacity:0}}
+  .tile-cap.bad{fill:var(--crit-soft);letter-spacing:.02em}
+
+  /* narrow or portrait screens can't fit on one screen - stack and allow scrolling */
+  @media (max-width:1000px), (max-aspect-ratio:1/1){
+    body{overflow:auto}
+    .wrap{height:auto}
+    .stage{flex-direction:column}
+    .frame{flex:0 0 auto;aspect-ratio:1430/980;width:100%;height:auto;max-width:100%}
+    .rightcol{max-width:none}
+    svg{width:100%;height:auto}
+    .soc{grid-template-columns:1fr;grid-template-rows:none}
+    .panel{min-height:230px}
+  }
+
+  /* ---- booth mode: auto-play button, narration strip, network map ---- */
+  .btn-auto{color:var(--info);border-color:rgba(59,155,240,.4)}
+  .btn-auto:hover{color:var(--ink);border-color:var(--info)}
+  .btn-auto.on{color:var(--amber);border-color:var(--amber);background:var(--amber-fill)}
+
+  .narration{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:10px 18px;border-radius:12px;
+    background:linear-gradient(180deg,#0f1f31,#0b1724);border:1px solid var(--edge);
+    font-size:15px;color:var(--ink);transition:border-color .4s,background .4s}
+  .narr-stage{flex:0 0 auto;font-weight:800;letter-spacing:.12em;font-size:12px;padding:4px 12px;border-radius:999px;
+    background:var(--panel-3);border:1px solid var(--edge);color:var(--muted);transition:color .4s,border-color .4s,background .4s}
+  .narr-text{font-weight:600}
+  .narration.s-normal{border-color:var(--ok-line)} .narration.s-normal .narr-stage{color:var(--ok);border-color:var(--ok-line)}
+  .narration.s-attack,.narration.s-detect{border-color:rgba(246,73,79,.55);background:linear-gradient(180deg,#241019,#0d1724)}
+  .narration.s-attack .narr-stage,.narration.s-detect .narr-stage{color:var(--crit);border-color:rgba(246,73,79,.6);background:var(--crit-fill)}
+  .narration.s-contain{border-color:rgba(59,155,240,.5)} .narration.s-contain .narr-stage{color:var(--info);border-color:rgba(59,155,240,.5)}
+  .narration.s-recover{border-color:var(--ok-line)} .narration.s-recover .narr-stage{color:var(--ok);border-color:var(--ok-line);background:var(--ok-fill)}
+
+  .netpanel{flex:0 0 auto;background:linear-gradient(180deg,#0f1a2b,#0b1420);border:1px solid var(--edge);border-radius:12px;padding:8px 12px 4px;display:flex;flex-direction:column;gap:3px}
+  .netpanel-head{font-weight:700;letter-spacing:1.5px;font-size:11px;color:var(--muted)}
+  .nm{width:100%;height:auto}
+  .nm .nm-t{font-size:10px;font-weight:700;fill:var(--muted);text-anchor:middle}
+  .nm .nm-ip{font-size:8.5px;fill:var(--dim);text-anchor:middle;font-family:var(--font-mono)}
+  .nm .nm-status{font-size:9px;font-weight:700;fill:var(--dim);text-anchor:middle;letter-spacing:.08em;transition:fill .35s}
+  .nm .nm-ok-lbl{font-size:8px;fill:var(--ok);text-anchor:middle;letter-spacing:.06em;opacity:.85}
+  .nm-node rect{fill:var(--panel-3);stroke:var(--steel-dim);stroke-width:1.5;transition:stroke .35s}
+  .nm-hmi rect{stroke:var(--ok)}
+  .nm-plc rect{stroke:var(--info)}
+  .nm-link-ok{stroke:var(--ok);stroke-width:2.5;opacity:.85}
+  .nm-link-bad{stroke:var(--crit);stroke-width:2.5;opacity:0;transition:opacity .35s}
+  .nm-break{opacity:0;transition:opacity .35s}
+  .nm-break line{stroke:var(--crit);stroke-width:3;stroke-linecap:round}
+  .nm-dev{opacity:.42;transition:opacity .35s}
+  .nm.s-attack .nm-dev,.nm.s-detect .nm-dev{opacity:1}
+  .nm.s-attack .nm-dev rect,.nm.s-detect .nm-dev rect{stroke:var(--crit)}
+  .nm.s-attack .nm-link-bad,.nm.s-detect .nm-link-bad{opacity:.95;stroke-dasharray:6 4;animation:nmflow 1s linear infinite}
+  .nm.s-attack .nm-status,.nm.s-detect .nm-status{fill:var(--crit)}
+  .nm.isolated .nm-dev{opacity:.42}
+  .nm.isolated .nm-dev rect{stroke:var(--dim)}
+  .nm.isolated .nm-link-bad{opacity:.3;stroke:var(--dim);stroke-dasharray:none;animation:none}
+  .nm.isolated .nm-break{opacity:1}
+  .nm.isolated .nm-status{fill:var(--crit)}
+  @keyframes nmflow{to{stroke-dashoffset:-20}}
+
+  @media (prefers-reduced-motion: reduce){
+    *{animation:none !important;transition:none !important}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="tb-brand">STATION 22 · OT SOC<small>DIHYDROGEN MONOXIDE TANK</small></div>
+    <ol class="pipeline" id="pipeline">
+      <li data-stage="normal"><span class="n">1</span>Normal</li>
+      <li data-stage="attack"><span class="n">2</span>Attack</li>
+      <li data-stage="detect"><span class="n">3</span>Detect</li>
+      <li data-stage="contain"><span class="n">4</span>Contain</li>
+      <li data-stage="recover"><span class="n">5</span>Recover</li>
+    </ol>
+    <button class="btn-reset btn-auto" id="btn-auto">▶ Auto-play</button>
+    <button class="btn-reset" id="btn-reset">⟳ Reset Demo</button>
+  </header>
+
+  <div class="narration s-normal" id="narration">
+    <span class="narr-stage" id="narr-stage">NORMAL</span>
+    <span class="narr-text" id="narr-text">Normal operations — only the approved HMI (192.0.2.30) may command the PLC.</span>
+  </div>
+
+  <div class="stage">
+  <div class="frame">
+    <svg id="svg" viewBox="0 0 1430 980" role="img" aria-label="Station 22 Dihydrogen Monoxide Tank process HMI">
+      <defs>
+        <pattern id="s-grid-s" width="22" height="22" patternUnits="userSpaceOnUse"><path class="g-minor" d="M22 0 H0 V22"></path></pattern>
+        <pattern id="s-grid-l" width="110" height="110" patternUnits="userSpaceOnUse"><rect width="110" height="110" fill="url(#s-grid-s)"></rect><path class="g-major" d="M110 0 H0 V110"></path></pattern>
+        <linearGradient id="s-tankgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#13273b"></stop><stop offset="1" stop-color="#0a1523"></stop></linearGradient>
+        <linearGradient id="s-fluidgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--fluid-1)" stop-opacity=".92"></stop><stop offset="1" stop-color="var(--fluid-deep)" stop-opacity=".96"></stop></linearGradient>
+        <linearGradient id="s-metgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2d42"></stop><stop offset="1" stop-color="#0b1626"></stop></linearGradient>
+        <linearGradient id="s-fluidwarn" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff9a5a" stop-opacity=".92"></stop><stop offset="1" stop-color="#6e1b1b" stop-opacity=".96"></stop></linearGradient>
+        <filter id="s-glow" filterUnits="userSpaceOnUse" x="-800" y="-600" width="3200" height="2200"><feGaussianBlur stdDeviation="4" result="b"></feGaussianBlur><feMerge><feMergeNode in="b"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge></filter>
+        <filter id="s-glow-sm" filterUnits="userSpaceOnUse" x="-800" y="-600" width="3200" height="2200"><feGaussianBlur stdDeviation="2" result="b"></feGaussianBlur><feMerge><feMergeNode in="b"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge></filter>
+        <clipPath id="s-tankclip"><path d="M380 250 H600 C648 250 672 280 672 360 C672 440 648 470 600 470 H380 Z"></path></clipPath>
+      </defs>
+
+      <!-- ground -->
+      <rect width="1600" height="980" fill="url(#s-grid-l)"></rect>
+
+      <!-- header -->
+      <text class="h-title" x="48" y="56">STATION 22</text>
+      <text class="h-sub" x="50" y="82">DIHYDROGEN MONOXIDE TANK · PROCESS HMI</text>
+      <text class="h-ip mono" x="50" y="104">192.0.2.32 · SIMULATED PLC</text>
+      <g id="status" transform="translate(-140 0)">
+        <rect class="chip-bg" x="1196" y="34" width="356" height="46" rx="23"></rect>
+        <circle class="chip-dot" cx="1224" cy="57" r="7"></circle>
+        <text id="status-text" class="chip-t" x="1244" y="63">SYSTEM NORMAL</text>
+      </g>
+      <path class="g-major" d="M48 124 H1552"></path>
+
+      <!-- ===================== P&ID (faithful to the Station 22 drawing) ===================== -->
+
+      <!-- level-control loop: LT-101 (dual taps) -> LC-102 -> inlet control valve -->
+      <path class="sig" d="M606 180 H332"></path>
+      <path class="sig" d="M300 212 V236 H190 V272"></path>
+      <path class="sig" d="M640 214 V230 H450 M450 230 V250 M520 230 V250"></path>
+
+      <!-- LC-102 (level controller) -->
+      <g>
+        <rect class="inst-sq" x="268" y="148" width="64" height="64" rx="6"></rect>
+        <line class="inst-div" x1="268" y1="180" x2="332" y2="180"></line>
+        <text class="inst-fn mid" x="300" y="174">LC</text>
+        <text class="inst-no mid" x="300" y="200">102</text>
+      </g>
+      <!-- LT-101 (level transmitter) -->
+      <g>
+        <circle class="inst" cx="640" cy="180" r="34"></circle>
+        <text class="inst-fn mid" x="640" y="174">LT</text>
+        <text class="inst-no mid" x="640" y="196">101</text>
+      </g>
+
+      <!-- SUPPLY -> inlet diaphragm control valve -> tank -->
+      <text class="vlabel" x="40" y="290">SUPPLY</text>
+      <path class="arrow" d="M56 292 L72 300 L56 308 Z"></path>
+      <path class="pipe" d="M72 300 H166"></path>
+      <path class="pipe" d="M214 300 H380"></path>
+      <path class="act" d="M190 288 V274"></path>
+      <path class="act-dome" d="M176 274 Q190 260 204 274 Z"></path>
+      <path id="v-inlet" class="valve open" d="M166 288 L190 300 L166 312 Z M214 288 L190 300 L214 312 Z"></path>
+
+      <!-- TANK -->
+      <g clip-path="url(#s-tankclip)">
+        <rect id="liq" class="liq" x="380" y="360" width="292" height="110"></rect>
+      </g>
+      <path class="tank-shell" d="M380 250 H600 C648 250 672 280 672 360 C672 440 648 470 600 470 H380 Z" fill-opacity="0.001"></path>
+      <path class="tank-rim" d="M380 250 H600 C648 250 672 280 672 360 C672 440 648 470 600 470 H380 Z"></path>
+      <text class="tank-name mid" x="516" y="352">DIHYDROGEN MONOXIDE TANK</text>
+      <text class="tank-sub mid" x="516" y="372">TK-101 · ATMOSPHERIC</text>
+      <line class="hh-line" x1="380" y1="272" x2="672" y2="272"></line>
+      <text class="hh-lbl" x="680" y="276">HH 90%</text>
+      <g id="overflow" opacity="0">
+        <text class="ovf-lbl" x="516" y="242">⚠ OVERFLOW</text>
+        <circle class="drip drip-a" cx="408" cy="256" r="4" style="animation-delay:0s"></circle>
+        <circle class="drip drip-a" cx="596" cy="256" r="4" style="animation-delay:.28s"></circle>
+        <circle class="drip drip-a" cx="424" cy="258" r="3" style="animation-delay:.56s"></circle>
+        <circle class="drip drip-a" cx="580" cy="258" r="3" style="animation-delay:.84s"></circle>
+      </g>
+
+      <!-- vent -->
+      <path class="pipe" d="M590 250 V214"></path>
+      <path id="v-vent" class="valve open" d="M576 214 L590 222 L576 230 Z M604 214 L590 222 L604 230 Z"></path>
+      <path class="arrow" d="M584 204 L590 194 L596 204 Z"></path>
+      <text class="vlabel" x="612" y="214">VENT</text>
+
+      <!-- TI-102 (temperature) -->
+      <path class="sig" d="M672 360 H706"></path>
+      <g>
+        <circle class="inst" cx="738" cy="360" r="30"></circle>
+        <text class="inst-fn mid" x="738" y="354">TI</text>
+        <text class="inst-no mid" x="738" y="376">102</text>
+      </g>
+
+      <!-- ===== Branch A: metered discharge (FC-104) ===== -->
+      <path class="pipe" d="M440 470 V740 H360"></path>
+      <path class="arrow" d="M362 732 L346 740 L362 748 Z"></path>
+      <text class="vlabel" x="330" y="764">DISCHARGE</text>
+      <path class="sig" d="M372 560 H440"></path>
+      <path class="sig" d="M340 640 V592"></path>
+      <path class="sig" d="M372 668 H440"></path>
+      <g>
+        <rect class="inst-sq" x="308" y="528" width="64" height="64" rx="6"></rect>
+        <line class="inst-div" x1="308" y1="560" x2="372" y2="560"></line>
+        <text class="inst-fn mid" x="340" y="554">FC</text>
+        <text class="inst-no mid" x="340" y="580">104</text>
+      </g>
+      <path class="act" d="M440 548 V534"></path>
+      <path class="act-dome" d="M426 534 Q440 520 454 534 Z"></path>
+      <path id="v-disch" class="valve open" d="M416 548 L440 560 L416 572 Z M464 548 L440 560 L464 572 Z"></path>
+      <path class="orifice" d="M432 658 V682 M448 658 V682"></path>
+      <g>
+        <circle class="inst" cx="340" cy="668" r="28"></circle>
+        <text class="inst-fn mid" x="340" y="663">FT</text>
+        <text class="inst-no mid" x="340" y="681">104</text>
+      </g>
+
+      <!-- ===== Branch B: pump + heat-exchanger cooling loop ===== -->
+      <path class="pipe" d="M560 470 V540"></path>
+      <path class="thandle" d="M560 548 V536 M548 536 H572"></path>
+      <path id="v-hv" class="valve open" d="M536 548 L560 560 L536 572 Z M584 548 L560 560 L584 572 Z"></path>
+      <text class="vlabel" x="596" y="566">HV-103</text>
+      <path class="pipe" d="M560 572 V642"></path>
+      <g id="pump">
+        <circle class="pump-body" id="pump-body" cx="560" cy="678" r="36"></circle>
+        <path class="pump-imp" d="M560 678 L560 646 M560 678 L588 694 M560 678 L532 694"></path>
+        <text class="vlabel mid" x="560" y="736">PUMP P-101</text>
+      </g>
+      <path class="pipe" d="M596 678 H694"></path>
+      <path class="sig" d="M652 648 V678"></path>
+      <g>
+        <circle class="inst" cx="652" cy="620" r="26"></circle>
+        <text class="inst-fn mid" x="652" y="615">PI</text>
+        <text class="inst-no mid" x="652" y="633">105</text>
+      </g>
+      <g>
+        <circle class="hx-body" cx="730" cy="678" r="36"></circle>
+        <path class="hx-zig" d="M708 678 L720 666 L730 690 L740 666 L750 690 L752 678"></path>
+        <path class="cool" d="M700 714 V748"></path>
+        <path class="arrow" d="M694 740 L700 750 L706 740 Z"></path>
+        <path class="cool" d="M760 748 V714"></path>
+        <path class="arrow" d="M754 722 L760 712 L766 722 Z"></path>
+        <text class="vlabel mid" x="730" y="736">HX-101 COOLER</text>
+      </g>
+      <path class="pipe" d="M766 678 H900"></path>
+      <path class="arrow" d="M898 670 L914 678 L898 686 Z"></path>
+      <text class="vlabel" x="852" y="702">TO PROCESS</text>
+      <path class="sig" d="M820 648 V678"></path>
+      <g>
+        <circle class="inst" cx="820" cy="620" r="26"></circle>
+        <text class="inst-fn mid" x="820" y="615">PI</text>
+        <text class="inst-no mid" x="820" y="633">106</text>
+      </g>
+
+      <!-- plain-language captions: a small "what it is" label on every graphic -->
+      <g class="glabels">
+        <text class="glab mid" x="300" y="140">LEVEL CONTROLLER</text>
+        <text class="glab mid" x="640" y="238">LEVEL SENSOR</text>
+        <text class="glab mid" x="190" y="330">INLET VALVE</text>
+        <text class="glab mid" x="738" y="406">TEMP SENSOR</text>
+        <text class="glab mid" x="340" y="516">FLOW CONTROLLER</text>
+        <text class="glab mid" x="440" y="602">DISCHARGE VALVE</text>
+        <text class="glab mid" x="560" y="512">HAND VALVE</text>
+        <text class="glab mid" x="652" y="586">SUCTION PRESSURE</text>
+        <text class="glab mid" x="820" y="586">DISCHARGE PRESSURE</text>
+        <text class="glab mid" x="440" y="648">ORIFICE</text>
+        <text class="glab mid" x="340" y="710">FLOW METER</text>
+      </g>
+
+      <!-- auto-play speech-bubble callout (repositioned + shown per stage by updateCallout) -->
+      <g id="callout" class="callout bad" opacity="0" transform="translate(210 288)">
+        <path class="co-box" d="M-196 -80 H196 a10 10 0 0 1 10 10 V-36 a10 10 0 0 1 -10 10 H17 L0 -2 L-17 -26 H-196 a10 10 0 0 1 -10 -10 V-70 a10 10 0 0 1 10 -10 Z"></path>
+        <text id="co-text" class="co-text mid" x="0" y="-47">Fill valve forced open</text>
+      </g>
+
+      <!-- ============ OPERATOR PANEL (scaled + shifted left to free space on the right) ============ -->
+      <g id="oppanel" transform="translate(-22 12) scale(0.92)">
+      <rect class="card" x="1066" y="150" width="490" height="792" rx="14"></rect>
+      <text class="sect" x="1090" y="186">OPERATOR PANEL</text>
+
+      <!-- flow gauge -->
+      <g id="gauge" transform="translate(1311 352)">
+        <!-- segments + ticks injected by JS; readout sits below the dial, clear of the needle -->
+        <line id="needle" class="needle" x1="0" y1="0" x2="0" y2="-126"></line>
+        <circle class="needle-hub" cx="0" cy="0" r="11"></circle>
+        <text class="mid" x="0" y="46"><tspan id="flow-val" class="gz-val">0.0</tspan></text>
+        <text id="flow-unit" class="gz-unit mid" x="0" y="70">gpm</text>
+        <text class="gz-cap mid" x="0" y="94">FLOW · FT-104</text>
+      </g>
+      <!-- bell / alarm icon -->
+      <g class="bell" transform="translate(1476 214)" style="transform-box:fill-box;transform-origin:center">
+        <path d="M0 -8 C -9 -8 -12 0 -12 8 C -12 14 -16 16 -16 18 H16 C16 16 12 14 12 8 C12 0 9 -8 0 -8 Z"></path>
+        <path d="M-4 18 a4 4 0 0 0 8 0"></path>
+        <path d="M0 -8 V-13"></path>
+      </g>
+
+      <!-- readout tiles -->
+      <!-- row 1 -->
+      <g id="tile-level"><rect class="tile" x="1090" y="470" width="138" height="96" rx="10"></rect>
+        <text class="tile-cap" id="r-level-cap" x="1106" y="496">LEVEL · LT-101</text>
+        <text class="mono" x="1106" y="540"><tspan id="r-level" class="tile-val">0</tspan><tspan class="tile-unit" dx="4">%</tspan></text></g>
+      <g id="tile-temp"><rect class="tile" x="1242" y="470" width="138" height="96" rx="10"></rect>
+        <text class="tile-cap" x="1258" y="496">TEMP · TI-102</text>
+        <text class="mono" x="1258" y="540"><tspan id="r-temp" class="tile-val">0</tspan><tspan class="tile-unit" dx="4">°C</tspan></text></g>
+      <g id="tile-sp"><rect class="tile" x="1394" y="470" width="138" height="96" rx="10"></rect>
+        <text class="tile-cap" x="1410" y="496">DEMAND SP</text>
+        <text class="mono" x="1410" y="540"><tspan id="r-sp" class="tile-val">0</tspan><tspan class="tile-unit" dx="4">%</tspan></text></g>
+      <!-- row 2 -->
+      <g id="tile-p105"><rect class="tile" x="1090" y="580" width="138" height="96" rx="10"></rect>
+        <text class="tile-cap" x="1106" y="606">PI-105 SUCT</text>
+        <text class="mono" x="1106" y="650"><tspan id="r-p105" class="tile-val">0</tspan><tspan class="tile-unit" dx="4">psi</tspan></text></g>
+      <g id="tile-p106"><rect class="tile" x="1242" y="580" width="138" height="96" rx="10"></rect>
+        <text class="tile-cap" x="1258" y="606">PI-106 DISC</text>
+        <text class="mono" x="1258" y="650"><tspan id="r-p106" class="tile-val">0</tspan><tspan class="tile-unit" dx="4">psi</tspan></text></g>
+      <g id="tile-flow"><rect class="tile" x="1394" y="580" width="138" height="96" rx="10"></rect>
+        <text class="tile-cap" x="1410" y="606">FLOW · FT-104</text>
+        <text class="mono" x="1410" y="650"><tspan id="r-flow" class="tile-val">0.0</tspan><tspan class="tile-unit" dx="4">gpm</tspan></text></g>
+
+      <!-- knob -->
+      <g id="knob" transform="translate(1168 790)">
+        <circle class="knob-face" cx="0" cy="0" r="64"></circle>
+        <circle class="knob-bezel" cx="0" cy="0" r="53"></circle>
+        <line id="knob-ptr" class="knob-ptr" x1="0" y1="-30" x2="0" y2="-52"></line>
+        <text id="knob-val" class="knob-val mid" x="0" y="8">35%</text>
+        <text class="knob-cap mid" x="0" y="98">DEMAND</text>
+        <circle class="knob-hit" cx="0" cy="0" r="78"></circle>
+      </g>
+
+      <!-- pilot lamps -->
+      <g transform="translate(1330 772)">
+        <circle class="lamp-ring" cx="0" cy="0" r="30"></circle>
+        <circle id="lamp-run" class="lamp-run" cx="0" cy="0" r="22"></circle>
+        <text class="lamp-cap mid" x="0" y="54">RUN</text>
+      </g>
+      <g transform="translate(1440 772)">
+        <circle class="lamp-ring" cx="0" cy="0" r="30"></circle>
+        <circle id="lamp-alarm" class="lamp-alarm" cx="0" cy="0" r="22"></circle>
+        <text class="lamp-cap mid" x="0" y="54">ALARM</text>
+      </g>
+
+      <!-- buttons -->
+      <g id="btn-pump" class="btn">
+        <rect class="btn-bg" x="1090" y="872" width="210" height="52" rx="10"></rect>
+        <text id="btn-pump-t" class="btn-t mid" x="1195" y="905">START PUMP</text>
+      </g>
+      </g><!-- /oppanel -->
+      <!-- (attack scenario is driven from the SOC action bar below) -->
+    </svg>
+  </div>
+
+  <div class="rightcol">
+  <div class="actionbar">
+    <button class="act-btn ok" id="btn-normal">
+      <span class="ico">✓</span>
+      <span><b>Operator Command</b><small>Approved HMI (192.0.2.30) · routine setpoint change</small></span>
+    </button>
+    <button class="act-btn bad" id="btn-attack-inlet">
+      <span class="ico">⚠</span>
+      <span><b>Simulate Cyber-Attack</b><small>Unauthorized host forces the inlet valve open → tank overfills</small></span>
+    </button>
+  </div>
+
+  <div class="netpanel">
+    <div class="netpanel-head">NETWORK · WHO CAN COMMAND THE PLC</div>
+    <svg class="nm s-normal" id="netmap" viewBox="0 0 400 104" preserveAspectRatio="xMidYMid meet" aria-label="OT network: approved HMI and unauthorized laptop reaching the PLC">
+      <line class="nm-link-ok" x1="112" y1="52" x2="150" y2="52"></line>
+      <line class="nm-link-bad" x1="250" y1="52" x2="288" y2="52"></line>
+      <g class="nm-break"><line x1="263" y1="43" x2="275" y2="61"></line><line x1="275" y1="43" x2="263" y2="61"></line></g>
+      <text class="nm-ok-lbl" x="131" y="44">allowed</text>
+      <g class="nm-node nm-hmi"><rect x="14" y="32" width="98" height="40" rx="7"></rect><text class="nm-t" x="63" y="50">APPROVED HMI</text><text class="nm-ip" x="63" y="64">192.0.2.30</text></g>
+      <g class="nm-node nm-plc"><rect x="150" y="32" width="100" height="40" rx="7"></rect><text class="nm-t" x="200" y="50">STATION 22 PLC</text><text class="nm-ip" x="200" y="64">192.0.2.32:502</text></g>
+      <g class="nm-node nm-dev"><rect x="288" y="32" width="98" height="40" rx="7"></rect><text class="nm-t" x="337" y="50">DEV-LAPTOP</text><text class="nm-ip" x="337" y="64">192.0.2.66</text></g>
+      <text class="nm-status" id="nm-dev-status" x="337" y="90">idle</text>
+    </svg>
+  </div>
+
+  <section class="soc">
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">LIVE ALERT FEED</span><span class="panel-tag" id="feed-count">0 alerts</span></div>
+      <div class="panel-body" id="feed"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">DETECT &amp; TRIAGE</span><span class="panel-tag" id="triage-sev"></span></div>
+      <div class="panel-body" id="triage"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">RESPOND</span><span class="panel-tag" id="resp-status">Locked</span></div>
+      <div class="panel-body" id="respond"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">INCIDENT REPORT</span><span class="panel-tag">Timeline</span></div>
+      <div class="panel-body" id="timeline"></div>
+    </div>
+  </section>
+  </div><!-- /rightcol -->
+  </div><!-- /stage -->
+</div>
+
+<div class="screen-warn" id="screen-warn"></div>
+<div class="screen-alarm" id="screen-alarm"></div>
+<div class="toast" id="toast"></div>
+<div class="blocked-banner" id="blocked" role="alert" aria-live="assertive">
+  <div class="bb-card">
+    <div class="bb-ico">⛔</div>
+    <div class="bb-title">ATTACK BLOCKED</div>
+    <div class="bb-sub">DEV-LAPTOP is isolated from the OT network.</div>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var SVGNS="http://www.w3.org/2000/svg";
+  var $=function(id){return document.getElementById(id);};
+  var svg=$("svg");
+
+  /* ---------- geometry helpers ---------- */
+  function pol(cx,cy,r,deg){var a=(deg-90)*Math.PI/180;return [cx+r*Math.cos(a),cy+r*Math.sin(a)];}
+  function mk(tag,attrs,parent){var n=document.createElementNS(SVGNS,tag);for(var k in attrs)n.setAttribute(k,attrs[k]);if(parent)parent.appendChild(n);return n;}
+
+  /* ---------- gauge build (clean 180-degree dial; readout sits below) ---------- */
+  // Map value 0..100 to needle angle -90..+90 (left -> top -> right).
+  var GZ_MIN=-90, GZ_MAX=90, GZ_R=150;
+  function gzAngle(p){return GZ_MIN+(GZ_MAX-GZ_MIN)*Math.max(0,Math.min(1,p/100));}
+  var gz=$("gauge");
+  function gzArc(r,p0,p1){           // SVG arc path between two scale fractions (0..1) along the dial
+    var s=pol(0,0,r,GZ_MIN+(GZ_MAX-GZ_MIN)*p0), e=pol(0,0,r,GZ_MIN+(GZ_MAX-GZ_MIN)*p1);
+    var large=((p1-p0)*180)>180?1:0;
+    return "M"+s[0].toFixed(1)+" "+s[1].toFixed(1)+" A"+r+" "+r+" 0 "+large+" 1 "+e[0].toFixed(1)+" "+e[1].toFixed(1);
+  }
+  (function buildGauge(){
+    // dim background track (full sweep) + a value-fill arc drawn on top each render
+    mk("path",{"class":"gz-track",d:gzArc(GZ_R,0,1)},gz);
+    mk("path",{id:"gz-fill","class":"gz-fill green",d:""},gz);
+    // ticks + labels (majors labelled at 0/25/50/75/100, subtle minors between)
+    for(var t=0;t<=100;t+=12.5){
+      var a=gzAngle(t), maj=(t%25===0);
+      var i0=pol(0,0,GZ_R-22,a), i1=pol(0,0,GZ_R-(maj?38:31),a);
+      mk("line",{x1:i0[0].toFixed(1),y1:i0[1].toFixed(1),x2:i1[0].toFixed(1),y2:i1[1].toFixed(1),"class":"gz-tick"+(maj?" maj":"")},gz);
+      if(maj){var lp=pol(0,0,GZ_R-56,a);var tx=mk("text",{x:lp[0].toFixed(1),y:(lp[1]+5).toFixed(1),"class":"gz-tl mid"},gz);tx.textContent=t;}
+    }
+    // needle + hub + center bearing on top
+    gz.appendChild($("needle"));
+    gz.appendChild(gz.querySelector(".needle-hub"));
+    mk("circle",{"class":"needle-bearing",cx:0,cy:0,r:4},gz);
+  })();
+
+  /* ---------- knob value ring (270-degree sweep, gap at the bottom) ---------- */
+  var KNOB_R=72;
+  function knobArc(r,t0,t1){          // SVG arc between two setpoint fractions (0..1)
+    var a0=-135+270*t0, a1=-135+270*t1;
+    var s=pol(0,0,r,a0), e=pol(0,0,r,a1);
+    var large=(a1-a0)>180?1:0;
+    return "M"+s[0].toFixed(1)+" "+s[1].toFixed(1)+" A"+r+" "+r+" 0 "+large+" 1 "+e[0].toFixed(1)+" "+e[1].toFixed(1);
+  }
+  (function buildKnob(){
+    var k=$("knob"), ptr=$("knob-ptr");
+    // dim track + amber value fill, inserted behind the pointer/hub/value
+    k.insertBefore(mk("path",{"class":"knob-track",d:knobArc(KNOB_R,0,1)}), ptr);
+    k.insertBefore(mk("path",{id:"knob-fill","class":"knob-fill",d:""}), ptr);
+  })();
+
+  /* ---------- state + process model ---------- */
+  var FLOW_MAX=65;              // gpm at 100% demand
+  // scripted (not simulated) process state - values are set by actions, not integrated each frame
+  var st={ pump:true, setpoint:35, level:58, flow:22.75, tempC:24,
+           attackActive:false, attackVariant:"", reveal:false, reportLevel:54, procAlarmed:false };
+
+  function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+
+  /* ---------- scripted level animation (runs ONLY during an attack / recovery, then stops) ---------- */
+  var levelAnim=null;
+  function stopLevelAnim(){ if(levelAnim){ cancelAnimationFrame(levelAnim); levelAnim=null; } }
+  function animateLevel(target, ms){
+    stopLevelAnim();
+    var from=st.level, start=null, dur=Math.max(1, ms||1);
+    function frame(ts){
+      if(start==null) start=ts;
+      var t=Math.min(1,(ts-start)/dur);
+      st.level = from + (target-from)*t;
+      render();
+      if(t<1){ levelAnim=requestAnimationFrame(frame); }
+      else { st.level=target; levelAnim=null; render(); }
+    }
+    levelAnim=requestAnimationFrame(frame);
+  }
+
+  /* ---------- render ---------- */
+  var TANK_TOP=250, TANK_BOT=470, TANK_H=TANK_BOT-TANK_TOP;
+  function render(){
+    // tank fill (level is the only thing that animates, via animateLevel)
+    var ly = TANK_BOT - (st.level/100)*TANK_H;
+    var liq=$("liq"); liq.setAttribute("y",ly.toFixed(1)); liq.setAttribute("height",(TANK_BOT-ly).toFixed(1));
+    liq.classList.toggle("hot", st.level>=88);           // tank reddens near the top
+    $("overflow").setAttribute("opacity", st.level>=98 ? "1" : "0");
+
+    // valves: the LC-controlled inlet is the one an attacker forces open
+    setValve("v-inlet", st.attackActive ? "forced" : "open");
+    $("pump-body").classList.toggle("run", st.pump);
+    $("pump").classList.toggle("off", !st.pump);
+
+    // flow gauge: 0-100 gpm dial - needle + zone-colored fill arc both track the gpm reading
+    var p = clamp(st.flow, 0, 100);
+    $("needle").style.transform="rotate("+gzAngle(p).toFixed(1)+"deg)";
+    $("gz-fill").setAttribute("d", p>0.4 ? gzArc(GZ_R, 0, p/100) : "");
+    $("gz-fill").setAttribute("class", "gz-fill "+(p>=82?"red":p>=60?"amber":"green"));
+    $("flow-val").textContent = st.flow.toFixed(1);
+
+    // derived pressures (deterministic, from level + flow)
+    var p105 = Math.max(0, Math.min(12, 1 + st.level*0.06));
+    var p106 = st.pump ? Math.max(0, Math.min(120, 18 + st.flow*0.9)) : st.level*0.05;
+
+    var opLevel = st.level;
+
+    // readouts
+    $("r-level").textContent = Math.round(opLevel);
+    $("r-temp").textContent  = st.tempC.toFixed(1);
+    $("r-flow").textContent  = st.flow.toFixed(1);
+    $("r-p105").textContent  = p105.toFixed(1);
+    $("r-p106").textContent  = Math.round(p106);
+    $("r-sp").textContent    = Math.round(st.setpoint);
+
+    // knob
+    var sp=clamp(st.setpoint,0,100);
+    $("knob-ptr").style.transform="rotate("+(-135+270*(sp/100)).toFixed(1)+"deg)";
+    $("knob-fill").setAttribute("d", sp>0.5 ? knobArc(KNOB_R,0,sp/100) : "");
+    $("knob-val").textContent = Math.round(sp)+"%";
+
+    // alarms key off what the OPERATOR sees, so a spoof hides them until exposed
+    var hiLvl=opLevel>=90, loLvl=opLevel<=8, hiTmp=st.tempC>=48;
+    var alarm = hiLvl||loLvl||hiTmp;
+    svg.classList.toggle("alarm", alarm);
+    $("screen-alarm").classList.toggle("on", alarm);
+    $("screen-warn").classList.toggle("on", opLevel>=80 && !alarm);   // gentle red flash as it starts to overfill
+    // HIGH level from stopping the discharge pump (operator action, not a cyber attack) -> log a process alarm once
+    var procHigh = hiLvl && !st.attackActive && (narr.stage==="normal"||narr.stage==="recover");
+    if(procHigh && !st.procAlarmed){
+      st.procAlarmed=true;
+      addAlert({kind:"warn", sig:"⚠ HIGH tank level — discharge pump stopped", meta:"LT-101 process alarm · operator action, not a network event"});
+      addTl("⚠","Process alarm — tank HIGH level (discharge pump stopped)");
+      toast("⚠ HIGH LEVEL alarm — restart the pump to recover","bad");
+    } else if(!hiLvl && st.procAlarmed){
+      st.procAlarmed=false;
+    }
+    $("lamp-alarm").classList.toggle("on", alarm);
+    $("lamp-run").classList.toggle("on", st.pump && !alarm);
+    $("tile-level").classList.toggle("hot", hiLvl||loLvl);
+    $("tile-temp").classList.toggle("hot", hiTmp);
+    $("tile-p106").classList.toggle("hot", p106>=95);
+
+    var stx=$("status-text");
+    if(hiLvl) stx.textContent="ALARM · TANK LEVEL HIGH";
+    else if(loLvl) stx.textContent="ALARM · TANK LEVEL LOW";
+    else if(hiTmp) stx.textContent="ALARM · TEMPERATURE HIGH";
+    else if(st.pump) stx.textContent="RUNNING · NORMAL";
+    else stx.textContent="IDLE · PUMP STOPPED";
+  }
+  function setValve(id,kind){var v=$(id);v.classList.remove("open","throttle","shut","idle","forced");v.classList.add(kind);}
+
+  /* ---------- knob interaction ---------- */
+  (function(){
+    var hit=document.querySelector("#knob .knob-hit");
+    var dragging=false;
+    function ptAngle(ev){
+      // map the pointer into the KNOB's own local space (centre = 0,0) via its screen CTM,
+      // so it stays correct no matter how the SVG or operator panel is scaled/shifted
+      var kn=$("knob"), m=kn.getScreenCTM();
+      if(!m) return st.setpoint;
+      var pt=svg.createSVGPoint(); pt.x=ev.clientX; pt.y=ev.clientY;
+      var u=pt.matrixTransform(m.inverse());
+      var deg=Math.atan2(u.y,u.x)*180/Math.PI+90;   // 0 at top, relative to knob centre
+      if(deg>180)deg-=360;
+      return clamp((deg+135)/270*100,0,100);
+    }
+    // turning the knob sets the DEMAND setpoint; flow only follows it while the pump runs
+    function set(ev){ st.setpoint=ptAngle(ev); st.flow = st.pump ? st.setpoint/100*FLOW_MAX : 0; render(); }
+    hit.addEventListener("pointerdown",function(ev){autoStop();dragging=true;hit.setPointerCapture(ev.pointerId);set(ev);ev.preventDefault();});
+    hit.addEventListener("pointermove",function(ev){if(dragging)set(ev);});
+    hit.addEventListener("pointerup",function(ev){dragging=false;});
+    hit.addEventListener("pointercancel",function(){dragging=false;});
+  })();
+
+  /* ---------- buttons ---------- */
+  // stopping the discharge pump backs the tank up; starting it drains to setpoint (only outside an incident)
+  function pumpLevelEffect(){
+    if(st.attackActive) return;
+    if(narr.stage==="normal" || narr.stage==="recover"){
+      // the DEMAND setpoint (the % dial) sets the flow being cut, so it drives how fast the tank fills/drains:
+      // high demand = fast, low demand = slow
+      if(st.pump) animateLevel(58, clamp(16000 - st.setpoint*110, 5000, 16000));   // restart -> drain to setpoint
+      else        animateLevel(96, clamp(30000 - st.setpoint*220, 8000, 30000));   // stop -> overfill past the HIGH alarm
+    }
+  }
+  $("btn-pump").addEventListener("click",function(){
+    autoStop();
+    st.pump=!st.pump;
+    st.flow = st.pump ? st.setpoint/100*FLOW_MAX : 0;
+    this.classList.toggle("active",st.pump);
+    $("btn-pump-t").textContent=st.pump?"STOP PUMP":"START PUMP";
+    pumpLevelEffect();
+    if(!st.attackActive && (narr.stage==="normal"||narr.stage==="recover")){
+      toast(st.pump ? "Pump running — level draining to setpoint" : "⚠ Discharge pump stopped — tank level rising", st.pump?"ok":"warn");
+    }
+    render();
+  });
+  // (the scenario button was replaced by the SOC "Simulate Attack" action below)
+
+  /* ---------- public API (wire to live PLC data later) ---------- */
+  window.Station22={
+    setSim:function(){/* no continuous sim loop any more; kept for API compatibility */},
+    setPump:function(on){ st.pump=!!on; st.flow = st.pump ? st.setpoint/100*FLOW_MAX : 0; pumpLevelEffect(); render(); },
+    setSetpoint:function(v){ st.setpoint=clamp(+v,0,100); st.flow = st.pump ? st.setpoint/100*FLOW_MAX : 0; render(); },
+    scenario:function(name){ st.attackActive=(name==="overfill"||name==="attack"); render(); },
+    applyState:function(s){
+      if(s.level!=null)st.level=+s.level; if(s.flow!=null)st.flow=+s.flow;
+      if(s.tempC!=null)st.tempC=+s.tempC; if(s.setpoint!=null)st.setpoint=+s.setpoint;
+      if(s.pump!=null)st.pump=!!s.pump;
+      render();
+    }
+  };
+  /* ==================== SOC NARRATIVE (5-stage story) ==================== */
+  var STAGES=["normal","attack","detect","contain","recover"];
+  var narr={ stage:"normal", isolated:false, alerts:[], tl:[] };
+  var ATTACKER="192.0.2.66", HMI_IP="192.0.2.30", PLC_IP="192.0.2.32";
+  var VARIANTS={
+    inlet:{
+      title:"MALICIOUS CONTROL WRITE",
+      label:"inlet valve forced OPEN",
+      feed:"Unauthorized Modbus write — force inlet valve OPEN",
+      action:"Modbus write register — force inlet valve OPEN",
+      tactic:"Manipulation of Control",
+      attackTl:"forced the inlet valve OPEN — tank overfilling",
+      detectTl:"Analyst triage: confirmed unauthorized control write — classified malicious",
+      why:"The write came from a host that is NOT the approved operator HMI. On this OT LAN only "+HMI_IP+" may command the PLC — forcing the inlet open drives the tank to overfill.",
+      mitre:[["T0855","Unauthorized Command Message"],["T0836","Modify Parameter"],["T0831","Manipulation of Control"],["T0880","Loss of Safety"]],
+      packet:{hex:"00 3C 00 00 00 06 01 06 00 0A 00 64", fields:[
+        ["00 3C","Transaction ID"],["00 00","Protocol = Modbus"],["00 06","Length = 6 bytes"],
+        ["01","Unit ID (the PLC)"],["06","Function 6 = Write Single Register"],
+        ["00 0A","Register 10 = inlet valve cmd"],["00 64","Value = 100 (valve 100% OPEN)"]],
+        note:"No username, password, or token anywhere in this message. Modbus/TCP can't tell the operator HMI from "+ATTACKER+" — detection keys on WHO sent it."}
+    }
+  };
+  function curV(){ return VARIANTS.inlet; }
+
+  function nowT(){var d=new Date();return d.toLocaleTimeString("en-GB");}
+  function esc(s){var d=document.createElement("div");d.textContent=(s==null?"":s);return d.innerHTML;}
+  function toast(msg,kind){var t=$("toast");t.textContent=msg;t.className="toast show "+(kind||"");
+    clearTimeout(toast._t);toast._t=setTimeout(function(){t.className="toast "+(kind||"");},3600);}
+  function syncPumpBtn(){$("btn-pump").classList.toggle("active",st.pump);$("btn-pump-t").textContent=st.pump?"STOP PUMP":"START PUMP";}
+
+  var NARR={
+    normal:"Normal operations — only the approved HMI (192.0.2.30) may command the PLC.",
+    attack:"⚠ Unauthorized Modbus write from DEV-LAPTOP (192.0.2.66) — the fill valve is forced open and the tank is climbing.",
+    detect:"🚨 The network sensor caught it — flagged by WHO sent the command, not what. Response actions unlocked.",
+    contain:"🛡 DEV-LAPTOP isolated from the network — the malicious writes stop and the tank drains back.",
+    recover:"✔ Incident contained and closed. Modbus has no passwords — identity + network visibility are the defense."
+  };
+  function updateNarr(s){ var t=$("narr-text"); if(t){ t.textContent=NARR[s]||""; $("narration").className="narration s-"+s; var sc=$("narr-stage"); if(sc) sc.textContent=s.toUpperCase(); } }
+  function updateNet(s){
+    var nm=$("netmap"); if(!nm) return;
+    nm.setAttribute("class","nm s-"+s+(narr.isolated?" isolated":""));
+    var d=$("nm-dev-status"); if(d) d.textContent = narr.isolated ? "ISOLATED" : ((s==="attack"||s==="detect")?"UNAUTHORIZED":"idle");
+  }
+  // speech-bubble callouts pointing at the P&ID — only during auto-play (hands-off explainer)
+  var CALLOUTS={
+    attack:{t:"⚠ Fill valve forced open", x:210, y:288, cls:"bad"},
+    detect:{t:"⚠ Tank overfilling fast", x:470, y:300, cls:"bad"},
+    contain:{t:"🛡 Attacker isolated — draining", x:210, y:288, cls:"ok"},
+    recover:{t:"✓ Level back to normal", x:470, y:300, cls:"ok"}
+  };
+  function updateCallout(s){
+    var c=$("callout"); if(!c) return;
+    var m = (typeof auto!=="undefined" && auto.on) ? CALLOUTS[s] : null;
+    if(!m){ c.setAttribute("opacity","0"); return; }
+    c.setAttribute("transform","translate("+m.x+" "+m.y+")");
+    c.setAttribute("class","callout "+m.cls);
+    $("co-text").textContent=m.t;
+    c.setAttribute("opacity","1");
+  }
+  function setStage(s){
+    narr.stage=s;
+    var lis=$("pipeline").querySelectorAll("li"), idx=STAGES.indexOf(s);
+    lis.forEach(function(li,i){ li.className = i<idx ? "done" : (i===idx ? "active s-"+s : ""); });
+    renderRespond();
+    updateNarr(s); updateNet(s); updateCallout(s);
+    render();   // repaint stage-dependent visuals immediately (don't wait for the next frame)
+  }
+  function addAlert(a){a.time=nowT();narr.alerts.unshift(a);renderFeed();}
+  function addTl(icon,text){narr.tl.push({icon:icon,text:text,time:nowT()});renderTimeline();}
+
+  function renderFeed(){
+    var f=$("feed"), c=$("feed-count");
+    c.textContent=narr.alerts.length+(narr.alerts.length===1?" alert":" alerts");
+    if(!narr.alerts.length){ f.innerHTML='<div class="muted-note">Sensor online. Monitoring Modbus/TCP to the PLC ('+PLC_IP+':502)&hellip;</div>'; return; }
+    f.innerHTML=narr.alerts.map(function(a){
+      var k=a.kind, cls=(k==="crit"?"crit":k==="warn"?"warn":"auth"), pc=(k==="crit"?"c":k==="warn"?"w":"a"), pt=(k==="crit"?"CRIT":k==="warn"?"ALARM":"AUTH");
+      var meta = a.meta ? esc(a.meta) : ('src <span class="'+(k==="crit"?"ip-bad":"ip-ok")+'">'+esc(a.src)+'</span> &rarr; '+esc(PLC_IP)+':502');
+      return '<div class="alert '+cls+'">'+
+        '<div class="alert-top"><span class="alert-sig"><span class="pill '+pc+'">'+pt+'</span>'+esc(a.sig)+'</span><span class="alert-time">'+esc(a.time)+'</span></div>'+
+        '<div class="alert-meta">'+meta+'</div></div>';
+    }).join("");
+  }
+  function renderTriage(){
+    var box=$("triage"), sev=$("triage-sev");
+    if(narr.stage==="attack"){ box.innerHTML='<div class="muted-note">⏳ Sensor flagged a Modbus anomaly — correlating the source host…</div>'; sev.textContent="…"; return; }
+    var known=["detect","contain","recover"].indexOf(narr.stage)>=0;
+    if(!known){ box.innerHTML='<div class="muted-note">No active detection. The SOC is watching normal Modbus traffic.</div>'; sev.textContent=""; return; }
+    sev.textContent="SEVERITY 1";
+    var v=curV();
+    var mitre=v.mitre.map(function(m){return '<span class="mitre-chip"><b>'+m[0]+'</b> '+esc(m[1])+'</span>';}).join("");
+    var fields=v.packet.fields.map(function(p){return '<div class="pkt-field"><span class="pkt-hex">'+esc(p[0])+'</span><span class="pkt-mean">'+esc(p[1])+'</span></div>';}).join("");
+    box.innerHTML='<div class="triage-card"><div class="tc-head"><span class="tc-title">⚠ '+esc(v.title)+'</span><span class="tc-time">'+nowT()+'</span></div>'+
+      '<div class="tc-rows">'+
+      '<div class="tc-row"><span class="k">Source</span><span class="v bad">'+ATTACKER+' (DEV-LAPTOP)</span></div>'+
+      '<div class="tc-row"><span class="k">Target</span><span class="v">'+PLC_IP+':502 · Station 22 PLC</span></div>'+
+      '<div class="tc-row"><span class="k">Action</span><span class="v">'+esc(v.action)+'</span></div>'+
+      '<div class="tc-row"><span class="k">ATT&CK</span><span class="v">'+esc(v.tactic)+'</span></div>'+
+      '<div class="mitre">'+mitre+'</div>'+
+      '<div class="tc-row"><span class="k">Why</span><span class="tc-why">'+esc(v.why)+'</span></div>'+
+      '<details class="pkt"><summary>Show the Modbus packet</summary><div class="pkt-raw">'+esc(v.packet.hex)+'</div>'+fields+'<div class="pkt-note">'+esc(v.packet.note)+'</div></details>'+
+      '</div></div>';
+  }
+  function renderRespond(){
+    var wrap=$("respond"), tag=$("resp-status");
+    var known=["detect","contain","recover"].indexOf(narr.stage)>=0;
+    tag.textContent = !known ? "Locked" : (narr.isolated ? "Host isolated" : "Standing by");
+    if(!known){ wrap.innerHTML='<div class="respond-locked"><div class="lk">🔒</div><div>Response actions unlock once the SOC detects a threat.</div></div>'; return; }
+    // each response action is live only in its own stage: Isolate in Detect, Restore in Contain
+    var isoDis=(narr.stage==="detect")?"":"disabled", resDis=(narr.stage==="contain")?"":"disabled";
+    var note=narr.isolated?'🛡 DEV-LAPTOP is <b>isolated</b>. Try “Simulate Attack” again — it will be blocked.':'';
+    wrap.innerHTML='<div class="resp-actions">'+
+      '<button class="r-btn" id="btn-isolate" '+isoDis+'><span class="ico">⛔</span><span><b>Isolate Host</b><small>Cut DEV-LAPTOP off the OT network</small></span></button>'+
+      '<button class="r-btn" id="btn-restore" '+resDis+'><span class="ico">↺</span><span><b>Restore Control</b><small>Return the tank to its setpoint</small></span></button>'+
+      '<div class="resp-note">'+note+'</div></div>';
+    $("btn-isolate").addEventListener("click",function(){autoStop();doIsolate();});
+    $("btn-restore").addEventListener("click",function(){autoStop();doRestore();});
+  }
+  function renderTimeline(){
+    var box=$("timeline");
+    if(!narr.tl.length){ box.innerHTML='<div class="muted-note">The incident timeline fills in automatically as the demo runs.</div>'; return; }
+    box.innerHTML=narr.tl.map(function(e){return '<div class="tl"><div class="tl-ico">'+(e.icon||"•")+'</div><div><div class="tl-time">'+esc(e.time)+'</div><div class="tl-text">'+esc(e.text)+'</div></div></div>';}).join("");
+  }
+
+  function doNormalCmd(){
+    if(narr.stage==="attack"||narr.stage==="detect"||narr.stage==="contain"){ toast("Operator command logged","ok"); return; }
+    addAlert({kind:"auth",sig:"Authorized operator — FC-104 demand setpoint adjusted",src:HMI_IP+" (HMI)"});
+    toast("✓ Authorized operator command — no alarm","ok");
+  }
+  function doAttack(){
+    if(narr.isolated){ showBlocked(); return; }
+    if(narr.stage!=="normal" && narr.stage!=="recover"){ toast("An attack is already in progress","warn"); return; }
+    st.attackVariant="inlet";
+    st.attackActive=true; st.reveal=false;
+    var v=curV();
+    setStage("attack");
+    addAlert({kind:"crit",sig:v.feed,src:ATTACKER});
+    addTl("⚡","DEV-LAPTOP ("+ATTACKER+") sent an unauthorized Modbus write — "+v.attackTl);
+    toast("⚠ Unauthorized write accepted by PLC — "+v.label,"bad");
+    renderTriage();
+    animateLevel(100, 11000);   // the forced inlet overfills the tank over ~11s (slower, more dramatic)
+    clearTimeout(doAttack._t); doAttack._t=setTimeout(function(){ if(narr.stage==="attack") doDetect(); }, 6000);  // ~6s so the "Fill valve forced open" bubble is readable before detect swaps it
+  }
+  function doDetect(){
+    st.reveal=true;   // the SOC exposes the unauthorized write
+    setStage("detect");
+    addTl("🚨","IDS alert: Modbus write to the PLC from "+ATTACKER+" (non-operator host)");
+    addTl("🔎",curV().detectTl);
+    renderTriage();
+  }
+  function doIsolate(){
+    narr.isolated=true; st.attackActive=false; setStage("contain");
+    animateLevel(58, 5000);   // control restored -> tank drains back to setpoint
+    addTl("🛡","SOC isolated DEV-LAPTOP — disconnected from the OT network");
+    toast("DEV-LAPTOP isolated — control returned to the PLC","ok");
+    renderTriage();
+  }
+  function doRestore(){
+    st.attackActive=false; st.pump=true; st.flow=st.setpoint/100*FLOW_MAX; syncPumpBtn(); setStage("recover");
+    animateLevel(58, 2500);   // settle back to the setpoint
+    addTl("✔","Operator restored level control — tank returning to setpoint");
+    addTl("📄","Incident logged and closed — normal operations resumed");
+    toast("Control restored — tank returning to setpoint","ok");
+    renderTriage();
+  }
+  function doReset(){
+    stopLevelAnim();
+    st.attackActive=false; st.attackVariant=""; st.reveal=false; st.reportLevel=54; st.procAlarmed=false;
+    narr.isolated=false; narr.alerts=[]; narr.tl=[];
+    st.pump=true; st.level=58; st.setpoint=35; st.flow=st.setpoint/100*FLOW_MAX; st.tempC=24; syncPumpBtn();
+    setStage("normal");
+    renderFeed(); renderTriage(); renderRespond(); renderTimeline();
+    toast("Demo reset to starting state","ok");
+  }
+  function showBlocked(){
+    var b=$("blocked"); b.classList.add("show");
+    clearTimeout(showBlocked._t); showBlocked._t=setTimeout(function(){b.classList.remove("show");},2600);
+    var last=narr.tl[narr.tl.length-1];
+    if(!(last && last.text.indexOf("BLOCKED")>=0)) addTl("🛡","Repeat attack from "+ATTACKER+" BLOCKED — host already isolated");
+  }
+
+  /* ---------- auto-play / attract mode ---------- */
+  var auto={on:false, timers:[]};
+  function autoClear(){ auto.timers.forEach(function(t){clearTimeout(t);}); auto.timers=[]; }
+  function autoAt(ms,fn){ auto.timers.push(setTimeout(fn,ms)); }
+  function autoStop(){ if(!auto.on) return; auto.on=false; autoClear(); var b=$("btn-auto"); if(b){b.textContent="▶ Auto-play";b.classList.remove("on");} var c=$("callout"); if(c) c.setAttribute("opacity","0"); }
+  function autoRun(){
+    autoClear();
+    doReset();                                                     // clean start each loop
+    autoAt(8000,  function(){ if(auto.on) doAttack(); });          // 8s on Normal, then attack (auto-detects ~6s later)
+    autoAt(24000, function(){ if(auto.on && narr.stage==="detect")  doIsolate(); });  // ~16s to watch the attack, overfill + detect
+    autoAt(36000, function(){ if(auto.on && narr.stage==="contain") doRestore(); });  // ~12s to watch containment / draining
+    autoAt(48000, function(){ if(auto.on) autoRun(); });           // ~12s on Recover, then loop (~48s/cycle)
+  }
+  function autoToggle(){
+    if(auto.on){ autoStop(); return; }
+    auto.on=true; var b=$("btn-auto"); b.textContent="⏸ Stop"; b.classList.add("on"); autoRun();
+  }
+  $("btn-auto").addEventListener("click",autoToggle);
+
+  // a manual control takes over from auto-play the moment it's used
+  $("btn-attack-inlet").addEventListener("click",function(){autoStop();doAttack();});
+  $("btn-normal").addEventListener("click",function(){autoStop();doNormalCmd();});
+  $("btn-reset").addEventListener("click",function(){autoStop();doReset();});
+  $("blocked").addEventListener("click",function(){this.classList.remove("show");});
+
+  // scripted start: pump running at nominal demand, clean baseline (no continuous loop)
+  st.pump=true; st.flow=st.setpoint/100*FLOW_MAX; syncPumpBtn();
+  setStage("normal"); renderFeed(); renderTriage(); renderRespond(); renderTimeline();
+  render();
+})();
+</script>
+</body>
+</html>

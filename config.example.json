@@ -1,0 +1,9 @@
+{
+  "_comment": "Placeholder only. The demo in index.html uses built-in sample data and does NOT read this file. These fields are a starting point if you later wire the window.Station22 API to a real or simulated controller. Keep real values out of version control (see .gitignore).",
+  "source": {
+    "host": "",
+    "port": 502,
+    "unit_id": 1,
+    "poll_interval_ms": 1000
+  }
+}
